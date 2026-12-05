@@ -6,7 +6,7 @@ hardware acceleration, backups and more.
 
 ## Requirements
 
-- Debian, Ubuntu, Fedora or Arch
+- Debian, Fedora or Arch
 
 ## Installation
 
