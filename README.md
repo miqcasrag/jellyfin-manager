@@ -1,0 +1,78 @@
+# Jellyfin Manager
+
+A single Bash script to install and run a **Jellyfin** media server on
+Docker: one menu (or one command) for the server, media storage,
+hardware acceleration, backups and more.
+
+## Requirements
+
+- Debian, Ubuntu, Fedora or Arch
+
+## Installation
+
+```bash
+git clone https://github.com/miqcasrag/jellyfin-manager.git
+cd jellyfin-manager
+chmod +x jellyfin-manager.sh
+./jellyfin-manager.sh
+```
+
+Then go to **Setup > Install**.
+
+## Usage
+
+```bash
+./jellyfin-manager.sh              # main menu
+./jellyfin-manager.sh server       # start/stop, status, logs, backup, restore
+./jellyfin-manager.sh media        # media storage and library folders
+./jellyfin-manager.sh hardware     # hardware acceleration
+./jellyfin-manager.sh sleep        # AutoSleep
+./jellyfin-manager.sh backup       # AutoBackup
+./jellyfin-manager.sh setup        # install, update, uninstall
+```
+
+Run `./jellyfin-manager.sh <section> --help` for each section's commands.
+
+## Features
+
+### 1. Server
+- Start, stop, restart, status (also shown on the main menu) and logs.
+- Manual backup and restore.
+
+### 2. Media
+- Pick a partition and mount it automatically by UUID, or use a path
+  that is already mounted.
+- Change the folders of each library, keeping the rest of its settings.
+
+### 3. Hardware
+Auto-detects the GPU (Intel, AMD or NVIDIA), sets up the container and
+applies the best transcoding settings inside Jellyfin. Falls back to CPU
+when no GPU is available. Includes diagnostics.
+
+### 4. AutoSleep
+Pauses Jellyfin when nobody is watching and wakes it up within a few
+seconds when someone connects.
+
+### 5. AutoBackup
+Scheduled backups (default daily at 08:30, last 30 kept) with optional
+upload to the cloud through rclone (default folder `Jellyfin-Backups`,
+last 10 kept).
+
+### 6. Setup
+- **Install** — a new install, or **restore from a backup** (from a file
+  or from rclone).
+- **Update** — pull the latest Jellyfin image, keeping your settings.
+- **Uninstall** — full removal, after a final backup.
+
+## Backups
+
+Each backup is one file in `backups/`:
+
+- `jellyfin-<date>.tar.gz` — users, libraries, watch history, settings
+  and plugins
+
+Downloaded artwork is not included by default (it can be enabled in
+AutoBackup > Configure). The archive contains the Jellyfin API key: keep
+it private. AutoSleep and AutoBackup settings and the hardware
+acceleration are not included; on restore, the hardware is detected
+again and the library folders can be changed from Media > Libraries.
