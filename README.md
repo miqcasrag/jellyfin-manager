@@ -62,8 +62,8 @@ last 10 kept).
 - **Install** — a new install, or **restore from a backup** (from a file
   or from rclone).
 - **Update** — pull the latest Jellyfin image, keeping your settings.
-- **Uninstall** — full removal that leaves nothing behind, after a final
-  backup.
+- **Uninstall** — full removal that leaves nothing behind, with an
+  optional final backup.
 
 ## Backups
 

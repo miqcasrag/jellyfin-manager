@@ -5850,6 +5850,11 @@ update_server() {
 
     lock_or_fail || { pause; return; }
 
+    # Image in use before the pull: removed afterwards if a new one came,
+    # so every update doesn't leave ~1 GB of old image behind.
+    local old_id new_id
+    old_id="$(docker image inspect -f '{{.Id}}' "$JELLYFIN_IMAGE" 2>/dev/null)"
+
     info "Pulling latest Jellyfin image..."
 
     if ! compose pull jellyfin; then
@@ -5862,6 +5867,15 @@ update_server() {
 
     echo
 
+    new_id="$(docker image inspect -f '{{.Id}}' "$JELLYFIN_IMAGE" 2>/dev/null)"
+
+    if [[ -n "$old_id" && "$old_id" == "$new_id" ]] &&
+       [[ "$(container_state)" == "running" || "$(container_state)" == "paused" ]]; then
+        success "Jellyfin is already up to date."
+        pause
+        return
+    fi
+
     info "Recreating Jellyfin..."
 
     wake_if_paused
@@ -5870,6 +5884,11 @@ update_server() {
     if compose_up -d jellyfin; then
 
         success "Jellyfin updated successfully."
+
+        if [[ -n "$old_id" && "$old_id" != "$new_id" ]] &&
+           docker image rm "$old_id" >/dev/null 2>&1; then
+            info "Old image removed."
+        fi
 
     else
 
@@ -6313,7 +6332,7 @@ remove_docker_leftovers() {
     if [[ -n "$(docker image ls -q "$JELLYFIN_IMAGE" 2>/dev/null)" ]]; then
         info "Removing the Jellyfin Docker image..."
         docker image ls -q "$JELLYFIN_IMAGE" | sort -u |
-            xargs -r docker image rm -f >/dev/null 2>&1 || true
+            xargs -r docker image rm >/dev/null 2>&1 || true
     fi
 }
 
@@ -6443,8 +6462,9 @@ uninstall_server() {
 
     # Always a full removal, leaving nothing behind: container, image,
     # network, configuration, cache, systemd services, SELinux labels,
-    # the media disk's /etc/fstab entry and mount point, logs. First a
-    # final backup (also uploaded via rclone when enabled), then DELETE.
+    # the media disk's /etc/fstab entry and mount point, logs. First an optional
+    # final backup (asked, default yes; uploaded via rclone when enabled),
+    # then DELETE.
     # The files on the media disk are never touched; the backups/ folder
     # is offered for deletion at the very end. Docker, rclone and socat
     # stay installed (other tools may use them).
@@ -6490,41 +6510,47 @@ uninstall_server() {
     fi
     lock_or_fail || { pause; return; }
 
-    # --- Final backup ---------------------------------------
+    # --- Final backup (asked, recommended) ------------------
 
-    info "Final backup (users, libraries, watch history, settings) into:"
-    echo "    $BACKUP_DIR"
+    local answer backup_ok=0 backup_wanted=1
+    read -r -p "Make a final backup before uninstalling? [Y/n]: " answer || exit 0
+    [[ "$answer" =~ ^[Nn]$ ]] && backup_wanted=0
     echo
 
-    local backup_ok=0
+    if [[ "$backup_wanted" -eq 1 ]]; then
 
-    if do_backup 0 0; then
+        if do_backup 0 0; then
 
-        backup_ok=1
+            backup_ok=1
 
-        if [[ "$(backup_setting RCLONE_ENABLED 0)" == "1" ]] &&
-           [[ -n "$(backup_setting RCLONE_REMOTE)" ]]; then
+            if [[ "$(backup_setting RCLONE_ENABLED 0)" == "1" ]] &&
+               [[ -n "$(backup_setting RCLONE_REMOTE)" ]]; then
+                echo
+                do_remote_upload "$BACKUP_FILE" 0
+            fi
+
+        fi
+
+        echo
+
+        if [[ "$backup_ok" -ne 1 ]]; then
+
+            error "The final backup failed."
             echo
-            do_remote_upload "$BACKUP_FILE" 0
+
+            if ! confirm "Continue with the uninstall WITHOUT a final backup?"; then
+                info "Nothing was deleted."
+                pause
+                return
+            fi
+
+            echo
+
         fi
 
-    fi
-
-    echo
-
-    if [[ "$backup_ok" -ne 1 ]]; then
-
-        error "The final backup failed."
+    else
+        warning "No final backup: only the existing backups (if any) will remain."
         echo
-
-        if ! confirm "Continue with the uninstall WITHOUT a final backup?"; then
-            info "Nothing was deleted."
-            pause
-            return
-        fi
-
-        echo
-
     fi
 
     show_last_backups_before_delete
