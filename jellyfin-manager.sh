@@ -1991,7 +1991,8 @@ refresh_artwork_run() {
         fi
     done
 
-    # Actor photos come from the people task.
+    # Actor photos: the people task, plus one refresh per actor whose photo
+    # file is gone (Jellyfin doesn't download those again on its own).
     local task
     task="$(jf_api GET /ScheduledTasks 2>/dev/null |
         jq -r '.[] | select(.Key == "RefreshPeople" or .Name == "Refresh People") | .Id' | head -n1)"
@@ -1999,12 +2000,61 @@ refresh_artwork_run() {
         success "Actor photos refresh started."
     fi
 
+    refresh_missing_people_images
+
     [[ "$count" -gt 0 ]] || return 1
 
     echo
     info "Jellyfin downloads it in the background; covers show up as it goes"
     info "(Dashboard → Scheduled tasks shows the progress)."
     return 0
+}
+
+refresh_missing_people_images() {
+
+    # The database still lists photos that are no longer on disk (e.g.
+    # after restoring a backup without artwork), and Jellyfin never fetches
+    # those again. Ask for each actor's photo; where Jellyfin can't serve
+    # it, queue a refresh that replaces it. Only the broken ones, so it can
+    # be run again safely.
+    local -a people
+    local line id total checked=0 queued=0 port key
+
+    mapfile -t people < <(jf_api GET "/Persons?enableImages=true&enableImageTypes=Primary" 2>/dev/null |
+        jq -r '.Items[]? | select(.ImageTags.Primary != null) | [.Id, .Name] | @tsv')
+
+    total=${#people[@]}
+    [[ "$total" -gt 0 ]] || return 0
+
+    port="$(jellyfin_api_port)"
+    key="$(get_env_value JELLYFIN_API_KEY)"
+
+    info "Checking the photos of $total actors..."
+
+    for line in "${people[@]}"; do
+        id="${line%%$'\t'*}"
+        checked=$((checked + 1))
+
+        if ! curl -fsS -o /dev/null --max-time 15 \
+                -H "Authorization: MediaBrowser Token=\"$key\"" \
+                "http://127.0.0.1:$port/Items/$id/Images/Primary?maxWidth=1" 2>/dev/null; then
+            jf_api POST "/Items/$id/Refresh?MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh&ReplaceAllImages=true&ReplaceAllMetadata=false" \
+                >/dev/null 2>&1 && queued=$((queued + 1))
+        fi
+
+        if [[ -t 1 ]] && (( checked % 25 == 0 || checked == total )); then
+            printf '\r    %d/%d checked, %d missing' "$checked" "$total" "$queued"
+        fi
+    done
+    [[ -t 1 ]] && echo
+
+    if [[ "$queued" -gt 0 ]]; then
+        success "Missing actor photos queued: $queued."
+        info "Jellyfin downloads them one by one; with many actors it can take hours."
+        info "If Jellyfin restarts before it ends, run this again: it only redoes the missing ones."
+    else
+        success "All actor photos are in place."
+    fi
 }
 
 media_refresh_artwork() {
