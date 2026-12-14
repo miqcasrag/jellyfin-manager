@@ -1967,8 +1967,8 @@ library_edit() {
 refresh_artwork_run() {
 
     # Asks Jellyfin to download the artwork of every library again
-    # (posters, fanart, logos) and to check the people's photos. Needs the
-    # API ready. Jellyfin does it in the background.
+    # (posters, fanart, logos). Needs the API ready. Jellyfin does it in
+    # the background. Actor photos are a separate step (refresh_actors_run).
     local -a libs
     local line name id count=0
 
@@ -1991,23 +1991,25 @@ refresh_artwork_run() {
         fi
     done
 
-    # Actor photos: the people task, plus one refresh per actor whose photo
-    # file is gone (Jellyfin doesn't download those again on its own).
-    local task
-    task="$(jf_api GET /ScheduledTasks 2>/dev/null |
-        jq -r '.[] | select(.Key == "RefreshPeople" or .Name == "Refresh People") | .Id' | head -n1)"
-    if [[ -n "$task" ]] && jf_api POST "/ScheduledTasks/Running/$task" >/dev/null 2>&1; then
-        success "Actor photos refresh started."
-    fi
-
-    refresh_missing_people_images
-
     [[ "$count" -gt 0 ]] || return 1
 
     echo
     info "Jellyfin downloads it in the background; covers show up as it goes"
     info "(Dashboard → Scheduled tasks shows the progress)."
     return 0
+}
+
+refresh_actors_run() {
+    # The people task, plus one refresh per actor whose photo file is gone
+    # (Jellyfin doesn't download those again on its own). Needs the API.
+    local task
+    task="$(jf_api GET /ScheduledTasks 2>/dev/null |
+        jq -r '.[] | select(.Key == "RefreshPeople" or .Name == "Refresh People") | .Id' | head -n1)"
+    if [[ -n "$task" ]] && jf_api POST "/ScheduledTasks/Running/$task" >/dev/null 2>&1; then
+        success "\"Refresh People\" task started."
+    fi
+
+    refresh_missing_people_images
 }
 
 refresh_missing_people_images() {
@@ -2065,12 +2067,33 @@ media_refresh_artwork() {
     echo "────────────────────────────────────────"
     echo
 
-    info "Downloads posters, fanart and actor photos again for every library"
+    info "Downloads posters, fanart and logos again for every library"
     info "(e.g. after restoring a backup without artwork)."
+    info "Actor photos are a separate step: Media > Refresh actor photos."
     echo
 
     if jellyfin_api_ready; then
         refresh_artwork_run
+    fi
+
+    pause
+}
+
+media_refresh_actors() {
+
+    header "Jellyfin Media"
+
+    echo "Refresh actor photos"
+    echo "────────────────────────────────────────"
+    echo
+
+    info "Checks every actor's photo and downloads the missing ones again."
+    info "Checking takes a few minutes; Jellyfin then downloads them in the"
+    info "background, which can take hours with many actors."
+    echo
+
+    if jellyfin_api_ready; then
+        refresh_actors_run
     fi
 
     pause
@@ -2083,15 +2106,23 @@ offer_artwork_refresh() {
     RESTORE_NO_ARTWORK=0
 
     echo
-    local answer
-    read -r -p "This backup has no artwork. Download posters and photos again now? [Y/n]: " answer || return 0
-    [[ "$answer" =~ ^[Nn]$ ]] && { info "Later: Media > Refresh artwork."; return 0; }
+    local art actors
+    read -r -p "This backup has no artwork. Download posters and fanart again now? [Y/n]: " art || return 0
+    read -r -p "And the missing actor photos (can take hours)? [Y/n]: " actors || return 0
+
+    if [[ "$art" =~ ^[Nn]$ && "$actors" =~ ^[Nn]$ ]]; then
+        info "Later: Media > Refresh artwork / Refresh actor photos."
+        return 0
+    fi
 
     echo
     info "Waiting for Jellyfin to start..."
-    wait_for_jellyfin || { error "Jellyfin isn't answering yet. Later: Media > Refresh artwork."; return 0; }
+    wait_for_jellyfin || { error "Jellyfin isn't answering yet. Later: Media > Refresh artwork / Refresh actor photos."; return 0; }
 
-    jellyfin_api_ready && refresh_artwork_run
+    jellyfin_api_ready || return 0
+    [[ "$art" =~ ^[Nn]$ ]] || refresh_artwork_run
+    echo
+    [[ "$actors" =~ ^[Nn]$ ]] || refresh_actors_run
     return 0
 }
 
@@ -2197,8 +2228,9 @@ media_menu() {
         echo
         echo "  3  Libraries (folders of each library)"
         echo "  4  Refresh artwork"
+        echo "  5  Refresh actor photos"
         echo
-        echo "  5  Status"
+        echo "  6  Status"
         echo
         echo "  0  Back"
         echo
@@ -2210,7 +2242,8 @@ media_menu() {
             2) media_set_path ;;
             3) media_libraries ;;
             4) media_refresh_artwork ;;
-            5) media_storage_status ;;
+            5) media_refresh_actors ;;
+            6) media_storage_status ;;
             0) return ;;
             *)
                 error "Invalid selection."
@@ -2222,13 +2255,14 @@ media_menu() {
 }
 
 media_usage() {
-    echo "Usage: $(basename "$0") media [select|path|libraries|artwork|status]"
+    echo "Usage: $(basename "$0") media [select|path|libraries|artwork|actors|status]"
     echo
     echo "  (no argument)  interactive menu"
     echo "  select         pick a partition and mount it automatically (/etc/fstab, by UUID)"
     echo "  path           use a directory that is already mounted"
     echo "  libraries      change the folders of each library (keeps the rest of its settings)"
-    echo "  artwork        download posters, fanart and actor photos again"
+    echo "  artwork        download posters and fanart again"
+    echo "  actors         download the missing actor photos again"
     echo "  status         show the media storage and mounted filesystems"
 }
 
@@ -2240,6 +2274,7 @@ media_dispatch() {
         path)   media_set_path ;;
         libraries) media_libraries ;;
         artwork) media_refresh_artwork ;;
+        actors) media_refresh_actors ;;
         status) media_storage_status ;;
         remount) media_remount_run ;;      # internal: run by the udev-started service
         -h|--help) media_usage ;;
