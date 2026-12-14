@@ -2063,13 +2063,12 @@ media_refresh_artwork() {
 
     header "Jellyfin Media"
 
-    echo "Refresh artwork"
+    echo "Refresh metadata images › Posters and fanart"
     echo "────────────────────────────────────────"
     echo
 
     info "Downloads posters, fanart and logos again for every library"
     info "(e.g. after restoring a backup without artwork)."
-    info "Actor photos are a separate step: Media > Refresh actor photos."
     echo
 
     if jellyfin_api_ready; then
@@ -2079,11 +2078,43 @@ media_refresh_artwork() {
     pause
 }
 
+media_refresh_menu() {
+
+    local choice
+
+    while true; do
+
+        header "Jellyfin Media"
+
+        echo "Refresh metadata images"
+        echo "────────────────────────────────────────"
+        echo
+        echo "  1  Posters and fanart"
+        echo "  2  Actor photos"
+        echo
+        echo "  0  Back"
+        echo
+
+        read -r -p "Select: " choice || exit 0
+
+        case "$choice" in
+            1) media_refresh_artwork ;;
+            2) media_refresh_actors ;;
+            0) return ;;
+            *)
+                error "Invalid selection."
+                sleep 1
+                ;;
+        esac
+
+    done
+}
+
 media_refresh_actors() {
 
     header "Jellyfin Media"
 
-    echo "Refresh actor photos"
+    echo "Refresh metadata images › Actor photos"
     echo "────────────────────────────────────────"
     echo
 
@@ -2111,13 +2142,13 @@ offer_artwork_refresh() {
     read -r -p "And the missing actor photos (can take hours)? [Y/n]: " actors || return 0
 
     if [[ "$art" =~ ^[Nn]$ && "$actors" =~ ^[Nn]$ ]]; then
-        info "Later: Media > Refresh artwork / Refresh actor photos."
+        info "Later: Media > Refresh metadata images."
         return 0
     fi
 
     echo
     info "Waiting for Jellyfin to start..."
-    wait_for_jellyfin || { error "Jellyfin isn't answering yet. Later: Media > Refresh artwork / Refresh actor photos."; return 0; }
+    wait_for_jellyfin || { error "Jellyfin isn't answering yet. Later: Media > Refresh metadata images."; return 0; }
 
     jellyfin_api_ready || return 0
     [[ "$art" =~ ^[Nn]$ ]] || refresh_artwork_run
@@ -2227,10 +2258,9 @@ media_menu() {
         echo "  2  Use an existing path"
         echo
         echo "  3  Libraries (folders of each library)"
-        echo "  4  Refresh artwork"
-        echo "  5  Refresh actor photos"
+        echo "  4  Refresh metadata images"
         echo
-        echo "  6  Status"
+        echo "  5  Status"
         echo
         echo "  0  Back"
         echo
@@ -2241,9 +2271,8 @@ media_menu() {
             1) media_select_partition ;;
             2) media_set_path ;;
             3) media_libraries ;;
-            4) media_refresh_artwork ;;
-            5) media_refresh_actors ;;
-            6) media_storage_status ;;
+            4) media_refresh_menu ;;
+            5) media_storage_status ;;
             0) return ;;
             *)
                 error "Invalid selection."
@@ -6483,7 +6512,7 @@ install_server() {
 
     else
 
-        [[ "${RESTORE_NO_ARTWORK:-0}" -eq 1 ]] && info "Once it runs, Media > Refresh artwork downloads the artwork again."
+        [[ "${RESTORE_NO_ARTWORK:-0}" -eq 1 ]] && info "Once it runs, Media > Refresh metadata images downloads the artwork again."
         info "Jellyfin remains OFFLINE."
         pause
 

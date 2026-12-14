@@ -44,8 +44,9 @@ Run `./jellyfin-manager.sh <section> --help` for each section's commands.
   that is already mounted. If the disk drops off and comes back, it is
   mounted again automatically.
 - Change the folders of each library, keeping the rest of its settings.
-- Download posters and fanart again, and, as a separate step, the missing
-  actor photos (both offered after restoring a backup without artwork).
+- Refresh metadata images: download posters and fanart again, or the
+  missing actor photos (both offered after restoring a backup without
+  artwork).
 
 ### 3. Hardware
 Auto-detects the GPU (Intel, AMD or NVIDIA), sets up the container and
