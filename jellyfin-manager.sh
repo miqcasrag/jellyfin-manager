@@ -3610,7 +3610,67 @@ configure_auto_sleep() {
     info "Jellyfin will sleep after $idle_min min with no active playback,"
     info "and wake automatically on the next connection to port $WAKE_PUBLIC_PORT."
 
+    echo
+    if wait_for_jellyfin && [[ "$(jf_api_status GET /System/Info)" == "200" ]]; then
+        align_jellyfin_daily_tasks || warning "Couldn't move Jellyfin's daily tasks (Dashboard → Scheduled tasks)."
+    else
+        warning "Jellyfin didn't answer: its daily tasks weren't moved after the backup."
+    fi
+
     pause
+}
+
+align_jellyfin_daily_tasks() {
+
+    # Jellyfin's daily tasks (02:00 chapter images, 03:00 trickplay...)
+    # never run while the server is suspended or Jellyfin is asleep: a
+    # paused container is frozen. Move every daily trigger to 15 min after
+    # the AutoBackup time (Jellyfin has just restarted then, so AutoSleep
+    # waits at least its idle timeout, and it doesn't pause while a task
+    # runs), 5 min apart. Interval and startup triggers are left alone.
+    # Needs the API ready.
+    local start h m mins json row id name body ticks
+    start="$(backup_setting BACKUP_START_TIME 08:30)"
+    h="${start%%:*}"; m="${start##*:}"
+    mins=$(( 10#$h * 60 + 10#$m + 15 ))
+
+    json="$(jf_api GET /ScheduledTasks 2>/dev/null)" || return 1
+
+    local -a rows
+    mapfile -t rows < <(jq -r '.[] | select(any(.Triggers[]?; .Type == "DailyTrigger")) | [.Id, .Name] | @tsv' <<< "$json")
+
+    [[ ${#rows[@]} -gt 0 ]] || return 0
+
+    info "Moving Jellyfin's daily tasks after the backup, while it is awake:"
+
+    for row in "${rows[@]}"; do
+        id="${row%%$'\t'*}"
+        name="${row#*$'\t'}"
+        ticks=$(( (mins % 1440) * 60 * 10000000 ))
+        body="$(jq -c --arg id "$id" --argjson t "$ticks" \
+            '.[] | select(.Id == $id) | [.Triggers[] | if .Type == "DailyTrigger" then .TimeOfDayTicks = $t else . end]' <<< "$json")"
+
+        if jf_api POST "/ScheduledTasks/$id/Triggers" "$body" >/dev/null 2>&1; then
+            printf '    %02d:%02d  %s\n' $(( (mins % 1440) / 60 )) $(( mins % 60 )) "$name"
+        else
+            warning "Could not change: $name"
+        fi
+        mins=$(( mins + 5 ))
+    done
+
+    return 0
+}
+
+realign_daily_tasks() {
+    # With AutoSleep on, keep Jellyfin's daily tasks right after the
+    # backup. Quietly skipped when Jellyfin can't be reached.
+    is_auto_sleep_enabled || return 0
+    [[ "$(container_state)" == "running" || "$(container_state)" == "paused" ]] || return 0
+    wake_if_paused
+    wait_for_jellyfin || return 0
+    [[ "$(jf_api_status GET /System/Info)" == "200" ]] || return 0
+    echo
+    align_jellyfin_daily_tasks || true
 }
 
 disable_auto_sleep() {
@@ -3835,6 +3895,8 @@ sleep_configure() {
     echo
     success "AutoSleep reconfigured."
     info "Applies on the next check (every 5 minutes) — no restart needed."
+
+    realign_daily_tasks
 
     pause
 }
@@ -4775,6 +4837,9 @@ backup_cmd_configure() {
     save_env_value "BACKUP_START_TIME" "$new_start"
     save_env_value "BACKUP_KEEP_LAST" "$((10#$new_keep))"
 
+    # Jellyfin's daily tasks follow the backup time (AutoSleep only).
+    realign_daily_tasks
+
     if [[ "$new_images" =~ ^[YySs]$ ]]; then
         save_env_value "BACKUP_IMAGES" "1"
     else
@@ -5381,6 +5446,26 @@ jellyfin_playing_count() {
     fi
 }
 
+jellyfin_running_tasks() {
+    # Prints how many of Jellyfin's scheduled tasks are running right now
+    # (library scan, trickplay, artwork...), or fails if unknown.
+    local json
+    json="$(jf_api GET /ScheduledTasks 2>/dev/null)" || return 1
+    if command -v jq >/dev/null 2>&1; then
+        jq '[.[] | select(.State == "Running")] | length' <<< "$json" 2>/dev/null || echo 0
+    else
+        { grep -o '"State":"Running"' <<< "$json" || true; } | wc -l
+    fi
+}
+
+jellyfin_busy_count() {
+    # Playback sessions + running tasks: what a backup must not cut short.
+    local playing tasks
+    playing="$(jellyfin_playing_count)" || return 1
+    tasks="$(jellyfin_running_tasks)" || tasks=0
+    echo $(( playing + tasks ))
+}
+
 wait_for_jellyfin() {
     local i
     for i in $(seq 1 90); do
@@ -5419,25 +5504,26 @@ do_backup() {
     local state count waited=0
     state="$(container_state)"
 
-    # Never stop Jellyfin under someone who is watching something.
-    if [[ "$state" == "running" ]] && count="$(jellyfin_playing_count)"; then
+    # Never stop Jellyfin under someone who is watching something, or in
+    # the middle of one of its scheduled tasks.
+    if [[ "$state" == "running" ]] && count="$(jellyfin_busy_count)"; then
 
         if [[ "$quiet" == "1" ]]; then
 
             while (( count > 0 )); do
 
                 if (( waited >= BACKUP_PLAYBACK_WAIT_MIN )); then
-                    backup_log_message "Skipped: playback still in progress after ${BACKUP_PLAYBACK_WAIT_MIN}min."
+                    backup_log_message "Skipped: playback or tasks still in progress after ${BACKUP_PLAYBACK_WAIT_MIN}min."
                     return 2
                 fi
 
                 if (( waited == 0 )); then
-                    backup_log_message "Waiting: $count active playback session(s)."
+                    backup_log_message "Waiting: $count playback session(s) / running task(s)."
                 fi
 
                 sleep 600
                 waited=$((waited + 10))
-                count="$(jellyfin_playing_count)" || count=0
+                count="$(jellyfin_busy_count)" || count=0
 
             done
 
@@ -5445,8 +5531,8 @@ do_backup() {
 
         elif (( count > 0 )); then
 
-            warning "Someone is watching something right now ($count session(s))."
-            warning "The backup stops Jellyfin for a moment and will interrupt it."
+            warning "Jellyfin is busy right now: $count playback session(s) / running task(s)."
+            warning "The backup stops Jellyfin for a moment and will interrupt them."
             echo
 
             if ! confirm "Back up anyway?"; then

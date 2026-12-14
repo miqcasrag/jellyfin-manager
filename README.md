@@ -54,7 +54,9 @@ when no GPU is available. Includes diagnostics.
 
 ### 4. AutoSleep
 Pauses Jellyfin when nobody is watching and wakes it up within a few
-seconds when someone connects.
+seconds when someone connects. It never pauses Jellyfin in the middle of
+a scheduled task, and moves Jellyfin's daily tasks to right after the
+backup, when it is awake.
 
 ### 5. AutoBackup
 Scheduled backups (default daily at 08:30, last 30 kept) with optional
