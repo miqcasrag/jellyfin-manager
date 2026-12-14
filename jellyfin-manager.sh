@@ -2090,7 +2090,7 @@ media_refresh_menu() {
         echo "────────────────────────────────────────"
         echo
         echo "  1  Posters and fanart"
-        echo "  2  Actor photos"
+        echo "  2  Actor photos (slow)"
         echo
         echo "  0  Back"
         echo
