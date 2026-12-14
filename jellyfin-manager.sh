@@ -1964,6 +1964,87 @@ library_edit() {
     done
 }
 
+refresh_artwork_run() {
+
+    # Asks Jellyfin to download the artwork of every library again
+    # (posters, fanart, logos) and to check the people's photos. Needs the
+    # API ready. Jellyfin does it in the background.
+    local -a libs
+    local line name id count=0
+
+    mapfile -t libs < <(jf_api GET /Library/VirtualFolders 2>/dev/null |
+        jq -r '.[] | select(.ItemId != null) | [.Name, .ItemId] | @tsv')
+
+    if [[ ${#libs[@]} -eq 0 ]]; then
+        warning "No libraries found."
+        return 1
+    fi
+
+    for line in "${libs[@]}"; do
+        name="${line%%$'\t'*}"
+        id="${line#*$'\t'}"
+        if jf_api POST "/Items/$id/Refresh?Recursive=true&MetadataRefreshMode=FullRefresh&ImageRefreshMode=FullRefresh&ReplaceAllMetadata=false&ReplaceAllImages=true&RegenerateTrickplay=false" >/dev/null 2>&1; then
+            success "Artwork refresh started: $name"
+            count=$((count + 1))
+        else
+            error "Could not start the refresh of: $name"
+        fi
+    done
+
+    # Actor photos come from the people task.
+    local task
+    task="$(jf_api GET /ScheduledTasks 2>/dev/null |
+        jq -r '.[] | select(.Key == "RefreshPeople" or .Name == "Refresh People") | .Id' | head -n1)"
+    if [[ -n "$task" ]] && jf_api POST "/ScheduledTasks/Running/$task" >/dev/null 2>&1; then
+        success "Actor photos refresh started."
+    fi
+
+    [[ "$count" -gt 0 ]] || return 1
+
+    echo
+    info "Jellyfin downloads it in the background; covers show up as it goes"
+    info "(Dashboard → Scheduled tasks shows the progress)."
+    return 0
+}
+
+media_refresh_artwork() {
+
+    header "Jellyfin Media"
+
+    echo "Refresh artwork"
+    echo "────────────────────────────────────────"
+    echo
+
+    info "Downloads posters, fanart and actor photos again for every library"
+    info "(e.g. after restoring a backup without artwork)."
+    echo
+
+    if jellyfin_api_ready; then
+        refresh_artwork_run
+    fi
+
+    pause
+}
+
+offer_artwork_refresh() {
+
+    # After a restore from a backup without artwork, once Jellyfin runs.
+    [[ "${RESTORE_NO_ARTWORK:-0}" -eq 1 ]] || return 0
+    RESTORE_NO_ARTWORK=0
+
+    echo
+    local answer
+    read -r -p "This backup has no artwork. Download posters and photos again now? [Y/n]: " answer || return 0
+    [[ "$answer" =~ ^[Nn]$ ]] && { info "Later: Media > Refresh artwork."; return 0; }
+
+    echo
+    info "Waiting for Jellyfin to start..."
+    wait_for_jellyfin || { error "Jellyfin isn't answering yet. Later: Media > Refresh artwork."; return 0; }
+
+    jellyfin_api_ready && refresh_artwork_run
+    return 0
+}
+
 media_libraries() {
 
     header "Jellyfin Media"
@@ -2065,8 +2146,9 @@ media_menu() {
         echo "  2  Use an existing path"
         echo
         echo "  3  Libraries (folders of each library)"
+        echo "  4  Refresh artwork"
         echo
-        echo "  4  Status"
+        echo "  5  Status"
         echo
         echo "  0  Back"
         echo
@@ -2077,7 +2159,8 @@ media_menu() {
             1) media_select_partition ;;
             2) media_set_path ;;
             3) media_libraries ;;
-            4) media_storage_status ;;
+            4) media_refresh_artwork ;;
+            5) media_storage_status ;;
             0) return ;;
             *)
                 error "Invalid selection."
@@ -2089,12 +2172,13 @@ media_menu() {
 }
 
 media_usage() {
-    echo "Usage: $(basename "$0") media [select|path|libraries|status]"
+    echo "Usage: $(basename "$0") media [select|path|libraries|artwork|status]"
     echo
     echo "  (no argument)  interactive menu"
     echo "  select         pick a partition and mount it automatically (/etc/fstab, by UUID)"
     echo "  path           use a directory that is already mounted"
     echo "  libraries      change the folders of each library (keeps the rest of its settings)"
+    echo "  artwork        download posters, fanart and actor photos again"
     echo "  status         show the media storage and mounted filesystems"
 }
 
@@ -2105,6 +2189,7 @@ media_dispatch() {
         select) media_select_partition ;;
         path)   media_set_path ;;
         libraries) media_libraries ;;
+        artwork) media_refresh_artwork ;;
         status) media_storage_status ;;
         remount) media_remount_run ;;      # internal: run by the udev-started service
         -h|--help) media_usage ;;
@@ -5916,10 +6001,11 @@ restore_apply() {
         info "Once Jellyfin is running, Hardware > Apply to Jellyfin sets it up for this GPU."
     fi
 
+    RESTORE_NO_ARTWORK=0
     if [[ "$had_images" -eq 0 ]]; then
-        info "This backup has no downloaded artwork. Once Jellyfin is running:"
-        info "Dashboard → Libraries → ⋮ on each library → Refresh metadata →"
-        info "'Search for missing metadata' to download posters and fanart again."
+        RESTORE_NO_ARTWORK=1
+        info "This backup has no downloaded artwork (posters, actor photos);"
+        info "it can be downloaded again once Jellyfin runs."
     fi
 
     local media
@@ -5971,6 +6057,8 @@ server_restore() {
         pause
         return
     fi
+
+    offer_artwork_refresh
 
     if [[ "$(get_hwaccel)" != "none" ]]; then
         echo
@@ -6217,8 +6305,14 @@ install_server() {
 
         start_server
 
+        if [[ "${RESTORE_NO_ARTWORK:-0}" -eq 1 ]]; then
+            offer_artwork_refresh
+            pause
+        fi
+
     else
 
+        [[ "${RESTORE_NO_ARTWORK:-0}" -eq 1 ]] && info "Once it runs, Media > Refresh artwork downloads the artwork again."
         info "Jellyfin remains OFFLINE."
         pause
 
