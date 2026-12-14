@@ -83,6 +83,5 @@ again and the library folders can be changed from Media > Libraries.
 
 ## Disclaimer
 
-This script was written with the help of Claude, an AI assistant made by
-Anthropic. Review it before running it on your system and use it at your
-own risk.
+This script was written with the help of an AI assistant. Review it
+before running it on your system and use it at your own risk.
