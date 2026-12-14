@@ -2063,7 +2063,7 @@ media_refresh_artwork() {
 
     header "Jellyfin Media"
 
-    echo "Refresh metadata images › Posters and fanart"
+    echo "Refresh images › Posters and fanart"
     echo "────────────────────────────────────────"
     echo
 
@@ -2086,7 +2086,7 @@ media_refresh_menu() {
 
         header "Jellyfin Media"
 
-        echo "Refresh metadata images"
+        echo "Refresh images"
         echo "────────────────────────────────────────"
         echo
         echo "  1  Posters and fanart"
@@ -2114,7 +2114,7 @@ media_refresh_actors() {
 
     header "Jellyfin Media"
 
-    echo "Refresh metadata images › Actor photos"
+    echo "Refresh images › Actor photos"
     echo "────────────────────────────────────────"
     echo
 
@@ -2142,13 +2142,13 @@ offer_artwork_refresh() {
     read -r -p "And the missing actor photos (can take hours)? [Y/n]: " actors || return 0
 
     if [[ "$art" =~ ^[Nn]$ && "$actors" =~ ^[Nn]$ ]]; then
-        info "Later: Media > Refresh metadata images."
+        info "Later: Media > Refresh images."
         return 0
     fi
 
     echo
     info "Waiting for Jellyfin to start..."
-    wait_for_jellyfin || { error "Jellyfin isn't answering yet. Later: Media > Refresh metadata images."; return 0; }
+    wait_for_jellyfin || { error "Jellyfin isn't answering yet. Later: Media > Refresh images."; return 0; }
 
     jellyfin_api_ready || return 0
     [[ "$art" =~ ^[Nn]$ ]] || refresh_artwork_run
@@ -2258,7 +2258,7 @@ media_menu() {
         echo "  2  Use an existing path"
         echo
         echo "  3  Libraries (folders of each library)"
-        echo "  4  Refresh metadata images"
+        echo "  4  Refresh images"
         echo
         echo "  5  Status"
         echo
@@ -6512,7 +6512,7 @@ install_server() {
 
     else
 
-        [[ "${RESTORE_NO_ARTWORK:-0}" -eq 1 ]] && info "Once it runs, Media > Refresh metadata images downloads the artwork again."
+        [[ "${RESTORE_NO_ARTWORK:-0}" -eq 1 ]] && info "Once it runs, Media > Refresh images downloads the artwork again."
         info "Jellyfin remains OFFLINE."
         pause
 
