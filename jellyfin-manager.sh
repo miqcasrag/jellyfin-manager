@@ -1282,7 +1282,165 @@ configure_fstab_mount() {
 
     success "Jellyfin media path saved."
 
+    install_media_remount && info "If the disk drops off and comes back, it is mounted again automatically."
+
     return 0
+}
+
+# ------------------------------------------------------------
+# Media disk auto-remount
+#
+# A USB disk that drops off for a second (power, cable) comes back as a
+# new device (sda -> sdb), but its mount point still points at the dead
+# one: every read fails with "Input/output error" until it is remounted.
+# A udev rule notices the disk's UUID coming back and starts a service
+# that remounts it and restarts Jellyfin (so the container sees the new
+# mount). Only for the fstab entry this script added.
+# ------------------------------------------------------------
+
+MEDIA_REMOUNT_UNIT="jellyfin-media-remount.service"
+MEDIA_UDEV_RULE="/etc/udev/rules.d/99-jellyfin-media-remount.rules"
+
+media_fstab_entry() {
+    # Prints "UUID MOUNTPOINT" of the fstab entry this script added for the
+    # media path, nothing if there is none.
+    local mp
+    mp="$(fstab_entries_to_remove "$(get_media_path)" | head -n 1)"
+    [[ -n "$mp" ]] || return 0
+
+    awk -v mp="$mp" '!/^[[:space:]]*#/ && $2 == mp && $1 ~ /^UUID=/ {
+        sub(/^UUID=/, "", $1); print $1, $2; exit }' "$FSTAB_FILE"
+}
+
+media_remount_installed() {
+    [[ -f "$MEDIA_UDEV_RULE" && -f "$SYSTEMD_DIR/$MEDIA_REMOUNT_UNIT" ]]
+}
+
+install_media_remount() {
+
+    local entry uuid self
+    entry="$(media_fstab_entry)"
+    [[ -n "$entry" ]] || return 1
+    uuid="${entry%% *}"
+    self="$(readlink -f "${BASH_SOURCE[0]}")"
+
+    ensure_sudo_cached "Setting up the automatic remount of the media disk" || return 1
+
+    sudo tee "$SYSTEMD_DIR/$MEDIA_REMOUNT_UNIT" >/dev/null << EOF
+[Unit]
+Description=Jellyfin - remount the media disk after it reconnects
+
+[Service]
+Type=oneshot
+ExecStart="$self" media remount --quiet
+EOF
+
+    sudo tee "$MEDIA_UDEV_RULE" >/dev/null << EOF
+# jellyfin-manager: remount the Jellyfin media disk when it reconnects.
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_UUID}=="$uuid", TAG+="systemd", ENV{SYSTEMD_WANTS}+="$MEDIA_REMOUNT_UNIT"
+EOF
+
+    selinux_allow_exec "$self" 2>/dev/null || true
+    sudo systemctl daemon-reload
+    sudo udevadm control --reload-rules 2>/dev/null || true
+    return 0
+}
+
+remove_media_remount() {
+    [[ -f "$MEDIA_UDEV_RULE" || -f "$SYSTEMD_DIR/$MEDIA_REMOUNT_UNIT" ]] || return 0
+    sudo rm -f -- "${MEDIA_UDEV_RULE:?}" "${SYSTEMD_DIR:?}/${MEDIA_REMOUNT_UNIT:?}"
+    sudo udevadm control --reload-rules 2>/dev/null || true
+    sudo systemctl daemon-reload 2>/dev/null || true
+}
+
+media_mount_healthy() {
+    # $1 = mount point. Readable, and backed by a device that still exists
+    # (a dead mount still lists /dev/sda2 after the disk came back as sdb).
+    local src
+    timeout 10 ls -- "$1" >/dev/null 2>&1 || return 1
+    src="$(findmnt -n -o SOURCE --target "$1" 2>/dev/null | tail -n 1)"
+    [[ -z "$src" || "$src" != /dev/* || -b "$src" ]]
+}
+
+media_remount_run() {
+
+    # Runs as root from the systemd service (started by udev), also at
+    # boot when the disk first appears: it does nothing while the mount
+    # is healthy.
+    local entry mp unit i
+    entry="$(media_fstab_entry)"
+    [[ -n "$entry" ]] || return 0
+    mp="${entry#* }"
+
+    sleep 3                                   # let the new device settle
+
+    if media_mount_healthy "$mp"; then
+        return 0
+    fi
+
+    echo "Media disk reconnected: remounting $mp"
+
+    unit="$(systemd-escape -p --suffix=mount "$mp")"
+
+    # Drop the dead mount, then mount the reconnected disk again (through
+    # its automount unit, the way it was set up).
+    systemctl stop "${unit%.mount}.automount" "$unit" 2>/dev/null
+    umount -l "$mp" 2>/dev/null
+    umount -l "$mp" 2>/dev/null
+    systemctl reset-failed "$unit" 2>/dev/null
+    systemctl start "${unit%.mount}.automount" 2>/dev/null || mount "$mp" 2>/dev/null
+
+    for i in 1 2 3 4 5; do
+        media_mount_healthy "$mp" && break
+        sleep 2
+    done
+
+    if ! media_mount_healthy "$mp"; then
+        echo "The media disk could not be mounted again."
+        return 1
+    fi
+
+    echo "Media disk mounted again."
+
+    # The container still holds the old (dead) mount: restart it, unless
+    # it was stopped on purpose.
+    [[ -f "$JELLYFIN_DIR/wake/manual-stop" ]] && return 0
+
+    case "$(container_state)" in
+        paused)
+            docker unpause jellyfin >/dev/null 2>&1
+            rm -f "$JELLYFIN_DIR/wake/asleep"
+            docker restart jellyfin >/dev/null 2>&1 && echo "Jellyfin restarted."
+            ;;
+        running)
+            docker restart jellyfin >/dev/null 2>&1 && echo "Jellyfin restarted."
+            ;;
+    esac
+
+    return 0
+}
+
+offer_media_remount() {
+
+    # Existing installs (media disk set up before this feature): set it up
+    # once, asking for sudo with the reason. Skipped if declined.
+    [[ -f "$COMPOSE_FILE" ]] || return 0
+    media_remount_installed && return 0
+    [[ -n "$(media_fstab_entry)" ]] || return 0
+    [[ -t 0 ]] || return 0
+
+    echo
+    info "Update: the media disk will be mounted again automatically if it"
+    info "drops off and comes back (otherwise Jellyfin can't read it)."
+    echo
+
+    if install_media_remount; then
+        success "Automatic remount of the media disk enabled."
+    else
+        warning "Skipped for now; it will be offered again next time."
+    fi
+
+    pause
 }
 
 media_storage_status() {
@@ -1948,6 +2106,7 @@ media_dispatch() {
         path)   media_set_path ;;
         libraries) media_libraries ;;
         status) media_storage_status ;;
+        remount) media_remount_run ;;      # internal: run by the udev-started service
         -h|--help) media_usage ;;
         *)
             error "Unknown command: $1"
@@ -6346,6 +6505,7 @@ uninstall_leftovers_exist() {
     done
 
     grep -qxF "$FSTAB_MARKER" "$FSTAB_FILE" 2>/dev/null && return 0
+    [[ -f "$MEDIA_UDEV_RULE" || -f "$SYSTEMD_DIR/$MEDIA_REMOUNT_UNIT" ]] && return 0
 
     if command -v docker >/dev/null 2>&1; then
         container_exists && return 0
@@ -6398,6 +6558,7 @@ uninstall_needs_sudo() {
     done
 
     [[ -n "$(fstab_entries_to_remove "$1")" ]] && return 0
+    [[ -f "$MEDIA_UDEV_RULE" || -f "$SYSTEMD_DIR/$MEDIA_REMOUNT_UNIT" ]] && return 0
     selinux_active && command -v semanage >/dev/null 2>&1 && return 0
     [[ -d /mnt/jellyfin-media && ! -O /mnt/jellyfin-media ]] && return 0
     foreign_files_in "$JELLYFIN_DIR" && return 0
@@ -6411,6 +6572,7 @@ remove_everything() {
     local media="$1" mps=()
 
     remove_all_units
+    remove_media_remount
     remove_selinux_labels
     remove_docker_leftovers
 
@@ -6833,14 +6995,15 @@ top_usage() {
 # Startup
 # ============================================================
 
-# Skipped when the AutoBackup timer runs this script as root, so it never
-# leaves root-owned files in the user's folders.
-if [[ "${1:-} ${2:-}" != "backup run" ]]; then
+# Skipped when a systemd service runs this script (AutoBackup, media
+# remount), so it never leaves root-owned files in the user's folders.
+if [[ "${1:-} ${2:-}" != "backup run" && "${1:-} ${2:-}" != "media remount" ]]; then
 
     migrate_compose_file
     secure_env_file
     repair_rclone_conf_owner || true
     migrate_to_user_mode
+    offer_media_remount
 
     # Regenerate the AutoSleep helper scripts on every launch, so fixes in
     # this file reach existing installs without disabling/re-enabling it.

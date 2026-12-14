@@ -41,7 +41,8 @@ Run `./jellyfin-manager.sh <section> --help` for each section's commands.
 
 ### 2. Media
 - Pick a partition and mount it automatically by UUID, or use a path
-  that is already mounted.
+  that is already mounted. If the disk drops off and comes back, it is
+  mounted again automatically.
 - Change the folders of each library, keeping the rest of its settings.
 
 ### 3. Hardware
