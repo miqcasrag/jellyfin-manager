@@ -6330,12 +6330,11 @@ update_server() {
         return
     fi
 
-    if [[ -n "$remote" ]]; then
-        info "A new Jellyfin version is available."
-    fi
+    jellyfin_show_update "$remote"
+    echo
 
     local rc=0
-    update_ask "Jellyfin now" || rc=$?
+    update_ask "Jellyfin now" jellyfin_release_notes "$JELLYFIN_OLD_VERSION" "$JELLYFIN_NEW_VERSION" || rc=$?
     if [[ "$rc" -ne 0 ]]; then
         [[ "$rc" -eq 1 ]] && info "Jellyfin update skipped."
         pause
@@ -7694,6 +7693,174 @@ jellyfin_local_digests() {
     # Digests of the jellyfin/jellyfin:latest image on this machine.
     docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
         "${JELLYFIN_IMAGE%%:*}:latest" 2>/dev/null | sed -n 's/^[^@]*@//p'
+}
+
+version_gt() {
+    # True when version $1 is newer than $2 (10.11.10 > 10.11.9).
+    [[ "$1" != "$2" ]] &&
+        [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" == "$1" ]]
+}
+
+jellyfin_hub_versions() {
+    # "digest version" for the recent version tags (10.11.5...) on Docker
+    # Hub. Best effort: only used to show version numbers.
+    local chunk name digest
+
+    command -v curl > /dev/null 2>&1 || return 1
+
+    curl -fsS --max-time 15 \
+        "https://hub.docker.com/v2/repositories/${JELLYFIN_IMAGE%%:*}/tags?page_size=100&ordering=last_updated" 2>/dev/null |
+        sed 's/{"creator"/\n&/g' |
+        while IFS= read -r chunk || [[ -n "$chunk" ]]; do
+            name="$(grep -o '"name":"[^"]*"' <<< "$chunk" | head -n 1 | cut -d'"' -f4)"
+            digest="$(grep -o '"digest":"sha256:[0-9a-f]*"' <<< "$chunk" | tail -n 1 | cut -d'"' -f4)"
+            [[ "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && -n "$digest" ]] && echo "$digest $name"
+        done
+}
+
+jellyfin_running_version() {
+    # The version Jellyfin reports while it runs (not while it sleeps: a
+    # paused container wouldn't answer).
+    [[ "$(container_state)" == "running" ]] || return 1
+    curl -fsS --max-time 5 "http://127.0.0.1:$(jellyfin_api_port)/System/Info/Public" 2>/dev/null |
+        grep -o '"Version":"[^"]*"' | head -n 1 | cut -d'"' -f4 |
+        grep -E '^[0-9]+(\.[0-9]+)+$'
+}
+
+JELLYFIN_OLD_VERSION=""
+JELLYFIN_NEW_VERSION=""
+
+jellyfin_show_update() {
+    # $1 = the new digest. "Jellyfin -- a new version is available
+    # (10.11.4 → 10.11.5)", or without the numbers when they can't be
+    # told. Keeps them in JELLYFIN_OLD_VERSION / JELLYFIN_NEW_VERSION
+    # (for the release notes).
+    local remote="$1" versions old="" new="" d
+
+    versions="$(jellyfin_hub_versions)"
+    [[ -n "$remote" ]] && new="$(awk -v d="$remote" '$1 == d {print $2; exit}' <<< "$versions")"
+
+    old="$(jellyfin_running_version)"
+    if [[ -z "$old" ]]; then
+        while IFS= read -r d; do
+            [[ -n "$d" ]] || continue
+            old="$(awk -v d="$d" '$1 == d {print $2; exit}' <<< "$versions")"
+            [[ -n "$old" ]] && break
+        done < <(jellyfin_local_digests)
+    fi
+
+    JELLYFIN_OLD_VERSION="$old"
+    JELLYFIN_NEW_VERSION="$new"
+
+    if [[ -n "$old" && -n "$new" ]]; then
+        echo "Jellyfin -- a new version is available ($old → $new)"
+    elif [[ -n "$new" ]]; then
+        echo "Jellyfin -- a new version is available ($new)"
+    else
+        echo "Jellyfin -- a new image is available"
+    fi
+}
+
+jellyfin_clean_notes() {
+    # Jellyfin's release notes (Markdown, stdin) made readable in a
+    # terminal: no contributors list, changelog links, "[PR #123], by
+    # @user", images, heading marks, bold or link syntax.
+    sed -e 's/\r$//' \
+        -e '/^#* *New Contributors/,$d' \
+        -e '/Full Changelog/d' \
+        -E \
+        -e 's/<[^>]*>//g' \
+        -e 's/\\u[dD][89a-fA-F][0-9a-fA-F]{2} ?//g' \
+        -e 's/ *\[PR #[0-9]+\](\([^)]*\))?//g' \
+        -e 's/,? by @[A-Za-z0-9_-]+( in https?:[^ ]*)?$//' \
+        -e 's/ in https:\/\/github\.com\/[^ ]*$//' \
+        -e 's/!?\[([^]]*)\]\([^)]*\)/\1/g' \
+        -e 's/\*\*//g' \
+        -e 's/^#+ *//' \
+        -e 's/^( *)\* /\1- /' |
+        cat -s |
+        sed -e '/./,$!d'
+}
+
+jellyfin_release_notes() {
+    # "l" at Jellyfin's question. $1 = version installed (may be empty),
+    # $2 = new version (may be empty: then the latest). Shows GitHub's
+    # release notes of every version after $1 up to $2, newest first,
+    # test versions (rc) left out. Returns 1 when GitHub can't be reached.
+    local old="$1" new="$2" json line tag="" pre="" body version notes shown=0
+    local re_body='^"body": *"(([^"\\]|\\.)*)"'
+
+    command -v curl > /dev/null 2>&1 || {
+        warning "Couldn't get Jellyfin's release notes (curl is not installed)."
+        return 1
+    }
+
+    json="$(curl -fsS --max-time 20 -H "Accept: application/vnd.github+json" \
+        "https://api.github.com/repos/jellyfin/jellyfin/releases?per_page=50" 2>/dev/null)"
+
+    if [[ -z "$json" ]]; then
+        warning "Couldn't get Jellyfin's release notes."
+        return 1
+    fi
+
+    # One key per line, also if the JSON comes on a single line.
+    json="${json//\"tag_name\":/$'\n'\"tag_name\":}"
+    json="${json//\"prerelease\":/$'\n'\"prerelease\":}"
+    json="${json//\"body\":/$'\n'\"body\":}"
+
+    while IFS= read -r line; do
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "$line" in
+            '"tag_name":'*)
+                tag="${line#*:}"
+                tag="${tag#*\"}"
+                tag="${tag%%\"*}"
+                tag="${tag#v}"
+                pre=""
+                ;;
+            '"prerelease":'*)
+                pre="${line#*:}"
+                pre="${pre//[[:space:],]/}"
+                pre="${pre:0:4}"
+                ;;
+            '"body":'*)
+                [[ -n "$tag" && "$pre" != "true" && "$tag" =~ ^[0-9]+(\.[0-9]+)+$ ]] || continue
+                version="$tag"
+                tag=""
+                # Releases come newest first.
+                if [[ -z "$new" ]]; then
+                    new="$version"
+                fi
+                version_gt "$version" "$new" && continue
+                [[ -n "$old" ]] && ! version_gt "$version" "$old" && break
+                if [[ "$line" =~ $re_body ]]; then
+                    body="${BASH_REMATCH[1]}"
+                    body="${body//\\\"/\"}"
+                    body="${body//\\\//\/}"
+                    notes="$(printf '%b' "$body" | strip_control | jellyfin_clean_notes)"
+                else
+                    notes=""
+                fi
+                echo -e "${BOLD}Jellyfin $version${RESET}"
+                echo "────────────────────────────────────────"
+                if [[ -n "${notes//[[:space:]]/}" ]]; then
+                    printf '%s\n' "$notes"
+                else
+                    echo "(no notes for this version)"
+                fi
+                echo
+                shown=$((shown + 1))
+                # Version installed unknown: only the new one.
+                [[ -z "$old" ]] && break
+                ;;
+        esac
+    done <<< "$json"
+
+    if [[ "$shown" -eq 0 ]]; then
+        echo "(no release notes found for this version)"
+    fi
+
+    return 0
 }
 
 update_check_collect() {
