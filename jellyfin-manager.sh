@@ -6302,6 +6302,12 @@ update_server() {
     fi
     echo
 
+    # Not installed: only the script could be updated.
+    if [[ ! -f "$COMPOSE_FILE" ]]; then
+        pause
+        return
+    fi
+
     check_jellyfin || {
         pause
         return
@@ -6932,7 +6938,9 @@ remove_everything() {
     rm -f -- "$BACKUP_LOG_FILE"
     # A restore interrupted half-way leaves its staging folder.
     find "$SCRIPT_DIR" -maxdepth 1 -name '.restore.*' -type d -exec rm -rf -- {} + 2>/dev/null
-    # The self-update's hidden copy of the repository.
+    # The self-update's hidden copy of the repository (after the main
+    # menu's background check, which may still be writing to it).
+    update_check_wait
     rm -rf -- "${SELF_UPDATE_CACHE:?}"
 
     return 0
