@@ -30,6 +30,10 @@ set -o pipefail
 # ============================================================
 
 SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# The script's real path and the arguments it was started with -- used by
+# the self-update to swap the file and re-open it.
+SCRIPT_PATH="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SCRIPT_ARGS=("$@")
 JELLYFIN_DIR="$SCRIPT_DIR/jellyfin"
 BACKUP_DIR="$SCRIPT_DIR/backups"
 
@@ -6281,6 +6285,23 @@ update_server() {
 
     header "Jellyfin Setup"
 
+    echo "Update"
+    echo "────────────────────────────────────────"
+    echo
+
+    # The main menu's background check uses git too: let it finish.
+    update_check_wait
+
+    # First the script itself: if it updates, it re-opens and comes back
+    # here (JFM_SELF_UPDATED set) to carry on.
+    if [[ -n "${JFM_SELF_UPDATED:-}" ]]; then
+        unset JFM_SELF_UPDATED
+        success "Script updated."
+    else
+        self_update_run "${UPDATE_FROM:-setup}"
+    fi
+    echo
+
     check_jellyfin || {
         pause
         return
@@ -6291,8 +6312,29 @@ update_server() {
         return
     }
 
-    echo "Update"
-    echo "────────────────────────────────────────"
+    # Then Jellyfin's image: asked, when there's a new one (or when it
+    # can't be told without downloading).
+    local remote locals
+    remote="$(jellyfin_remote_digest)"
+    locals="$(jellyfin_local_digests)"
+
+    if [[ -n "$remote" && -n "$locals" ]] && grep -qxF "$remote" <<< "$locals"; then
+        success "Jellyfin is up to date."
+        pause
+        return
+    fi
+
+    if [[ -n "$remote" ]]; then
+        info "A new Jellyfin version is available."
+    fi
+
+    local rc=0
+    update_ask "Jellyfin now" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+        [[ "$rc" -eq 1 ]] && info "Jellyfin update skipped."
+        pause
+        return
+    fi
     echo
 
     lock_or_fail || { pause; return; }
@@ -6890,6 +6932,8 @@ remove_everything() {
     rm -f -- "$BACKUP_LOG_FILE"
     # A restore interrupted half-way leaves its staging folder.
     find "$SCRIPT_DIR" -maxdepth 1 -name '.restore.*' -type d -exec rm -rf -- {} + 2>/dev/null
+    # The self-update's hidden copy of the repository.
+    rm -rf -- "${SELF_UPDATE_CACHE:?}"
 
     return 0
 }
@@ -7059,6 +7103,10 @@ uninstall_server() {
 
 setup_menu() {
 
+    # Re-opened after the script updated itself from Setup > Update: carry
+    # on with the update.
+    [[ "${JFM_SELF_UPDATED:-}" == "setup" ]] && update_server
+
     while true; do
 
         header "Jellyfin Setup"
@@ -7099,7 +7147,7 @@ setup_usage() {
     echo
     echo "  (no argument)   interactive menu"
     echo "  install         install Docker (if needed) and Jellyfin"
-    echo "  update          pull the latest Jellyfin image and recreate the container"
+    echo "  update          update the script itself, then the Jellyfin image"
     echo "  uninstall       final backup, then remove Jellyfin completely"
 }
 
@@ -7219,16 +7267,603 @@ server_dispatch() {
 }
 
 # ============================================================
+# Script self-update
+#
+# The script updates itself from its GitHub repository (branch main),
+# only when asked: first step of Setup > Update (also "u" in the main
+# menu). Unattended runs (systemd services, "backup run --quiet",
+# "media remount") never check or update.
+#
+# - If the script's folder is a git clone of the repository, it's
+#   updated with git (fast-forward only; refused on local changes).
+# - Otherwise the repository is kept in a small hidden cache
+#   ($SELF_UPDATE_CACHE). The new version is written to a temp file
+#   next to the script, checked (complete, bash -n), the old one is
+#   kept as .bak, and the new one swapped in with a single mv -- a
+#   running copy keeps reading the old file.
+# - Then the script re-opens itself. AutoSleep's helper scripts are
+#   written again by the new version when it starts; AutoBackup and the
+#   media remount run the script file, so they use it straight away.
+# - No connection to GitHub: it says so and carries on.
+# ============================================================
+
+SELF_UPDATE_REPO="https://github.com/miqcasrag/jellyfin-manager.git"
+SELF_UPDATE_BRANCH="main"
+SELF_UPDATE_FILE="jellyfin-manager.sh"      # its name in the repository
+SELF_UPDATE_CACHE="$SCRIPT_DIR/.jfm-update.git"
+SELF_UPDATE_TIMEOUT=60
+
+SELF_UPDATE_COMMITS=()
+SELF_UPDATE_KNOWN=1
+
+update_git() {
+    # $1 = timeout in seconds, then git's arguments, for anything that
+    # goes to GitHub. Never prompts (a missing/private repository fails
+    # instead of asking for a password) and never waits longer than the
+    # timeout.
+    local secs="$1"
+    shift
+    GIT_TERMINAL_PROMPT=0 timeout "$secs" git "$@" < /dev/null
+}
+
+strip_control() {
+    # Text from outside (commit messages) without control characters, so
+    # it can't send escape codes to the terminal. Keeps tabs and new lines.
+    tr -d '\000-\010\013-\037\177'
+}
+
+join_by() {
+    # $1 = separator, then the items.
+    local sep="$1" out="" item
+    shift
+    for item in "$@"; do
+        out+="${out:+$sep}$item"
+    done
+    printf '%s\n' "$out"
+}
+
+update_pager() {
+    # Shows stdin with less (q goes back), or just prints it.
+    if [[ -t 1 ]] && command -v less > /dev/null 2>&1; then
+        { cat; echo "(q to go back)"; } | less -R
+    else
+        cat
+    fi
+}
+
+update_ask() {
+    # $1 = what ("Update $1?"), then optionally a command that prints
+    # every change: then "l" shows them (and asks again).
+    # Returns 0 = yes (Enter too), 1 = no, 2 = no answer (input ended).
+    local subject="$1" answer prompt
+    shift
+
+    if [[ "$#" -gt 0 ]]; then
+        prompt="Update $subject? [Y/n, l = list all changes] "
+    else
+        prompt="Update $subject? [Y/n] "
+    fi
+
+    while true; do
+        read -r -p "$prompt" answer || return 2
+        if [[ "$#" -gt 0 && "$answer" =~ ^[Ll]$ ]]; then
+            "$@" | update_pager
+            continue
+        fi
+        [[ -z "$answer" || "$answer" =~ ^[Yy] ]] && return 0
+        return 1
+    done
+}
+
+self_update_is_clone() {
+    # The script's own folder is a git clone of the repository.
+    local dir url
+    dir="$(dirname -- "$SCRIPT_PATH")"
+    [[ -d "$dir/.git" ]] || return 1
+    url="$(git -C "$dir" remote get-url origin 2>/dev/null)" || return 1
+    [[ "$url" == *miqcasrag/jellyfin-manager* ]] || return 1
+    git -C "$dir" ls-files --error-unmatch -- "$(basename -- "$SCRIPT_PATH")" > /dev/null 2>&1
+}
+
+self_update_gitdir() {
+    # Prints the git option that points at the repository to read: the
+    # script's own clone, or the hidden cache.
+    if self_update_is_clone; then
+        printf '%s\n' "--git-dir=$(dirname -- "$SCRIPT_PATH")/.git"
+    else
+        printf '%s\n' "--git-dir=$SELF_UPDATE_CACHE"
+    fi
+}
+
+self_update_fetch() {
+    # $1 = timeout in seconds. Brings the latest version from GitHub into
+    # origin/main. Returns 1 when it can't be reached.
+    local secs="$1" gitdir
+
+    command -v git > /dev/null 2>&1 || return 1
+
+    if ! self_update_is_clone && [[ ! -d "$SELF_UPDATE_CACHE" ]]; then
+        git init --quiet --bare "$SELF_UPDATE_CACHE" > /dev/null 2>&1 || return 1
+    fi
+
+    gitdir="$(self_update_gitdir)"
+
+    update_git "$secs" "$gitdir" fetch --quiet "$SELF_UPDATE_REPO" \
+        "+refs/heads/$SELF_UPDATE_BRANCH:refs/remotes/origin/$SELF_UPDATE_BRANCH" || return 1
+
+    # Run as root: keep the cache owned like the script, so a later run as
+    # the normal user can still update it.
+    if [[ "$EUID" -eq 0 ]] && [[ -d "$SELF_UPDATE_CACHE" ]]; then
+        chown -R --reference="$SCRIPT_PATH" "$SELF_UPDATE_CACHE" 2> /dev/null || true
+    fi
+
+    return 0
+}
+
+self_update_status() {
+    # Compares this copy with origin/main (no network). Fills
+    # SELF_UPDATE_COMMITS with the new changes ("abc1234  2026-12-16
+    # message") and SELF_UPDATE_KNOWN (0 = this copy doesn't match any
+    # published version, e.g. edited by hand).
+    # Returns 0 = update available, 1 = up to date, 2 = can't tell.
+    local gitdir ref="origin/$SELF_UPDATE_BRANCH" local_blob remote_blob
+    local line commit="" base=""
+
+    SELF_UPDATE_COMMITS=()
+    SELF_UPDATE_KNOWN=1
+
+    command -v git > /dev/null 2>&1 || return 2
+
+    gitdir="$(self_update_gitdir)"
+
+    git "$gitdir" rev-parse --verify --quiet "$ref" > /dev/null 2>&1 || return 2
+
+    if self_update_is_clone; then
+
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log --format='%h  %ad  %s' --date=short "HEAD..$ref" 2>/dev/null | strip_control
+        )
+
+        [[ "${#SELF_UPDATE_COMMITS[@]}" -gt 0 ]] && return 0
+        return 1
+    fi
+
+    remote_blob="$(git "$gitdir" rev-parse --verify --quiet "$ref:$SELF_UPDATE_FILE" 2>/dev/null)" || return 2
+    local_blob="$(git hash-object --no-filters -- "$SCRIPT_PATH" 2>/dev/null)" || return 2
+
+    [[ "$local_blob" == "$remote_blob" ]] && return 1
+
+    # Which published version is this copy? Walk the file's history
+    # (newest first) for the commit whose version matches it.
+    while IFS= read -r line; do
+        if [[ "$line" == C\ * ]]; then
+            commit="${line#C }"
+        elif [[ "$line" == :* ]]; then
+            line="${line%%$'\t'*}"
+            read -r _ _ _ line _ <<< "$line"
+            if [[ "$line" == "$local_blob" ]]; then
+                base="$commit"
+                break
+            fi
+        fi
+    done < <(git "$gitdir" log --format='C %H' --raw --no-abbrev "$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null)
+
+    if [[ -n "$base" ]]; then
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log --format='%h  %ad  %s' --date=short "$base..$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null | strip_control
+        )
+    else
+        SELF_UPDATE_KNOWN=0
+        mapfile -t SELF_UPDATE_COMMITS < <(
+            git "$gitdir" log -n 5 --format='%h  %ad  %s' --date=short "$ref" -- "$SELF_UPDATE_FILE" 2>/dev/null | strip_control
+        )
+    fi
+
+    return 0
+}
+
+self_update_check_file() {
+    # $1 = downloaded script: not empty, starts with the shebang, ends
+    # with the final "esac" (so it isn't cut short), no syntax errors.
+    local f="$1"
+    [[ -s "$f" ]] || return 1
+    [[ "$(head -n 1 "$f")" == "#!/usr/bin/env bash" ]] || return 1
+    [[ "$(grep -v '^[[:space:]]*$' "$f" | tail -n 1)" == "esac" ]] || return 1
+    bash -n "$f" 2> /dev/null
+}
+
+self_update_apply() {
+    # Puts origin/main in place. Returns 1 (nothing changed) on any
+    # problem.
+    local dir name gitdir tmp new
+    dir="$(dirname -- "$SCRIPT_PATH")"
+    name="$(basename -- "$SCRIPT_PATH")"
+    gitdir="$(self_update_gitdir)"
+
+    if self_update_is_clone; then
+
+        # core.fileMode=false: "chmod +x" after cloning isn't a local
+        # change; the executable bit is put back after the update.
+        if [[ -n "$(git -C "$dir" -c core.fileMode=false status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+            warning "The script's folder has local changes:"
+            echo
+            git -C "$dir" -c core.fileMode=false status --short --untracked-files=no
+            echo
+            error "Script update cancelled to avoid overwriting them."
+            return 1
+        fi
+
+        if [[ "$(git -C "$dir" symbolic-ref --short HEAD 2>/dev/null)" != "$SELF_UPDATE_BRANCH" ]]; then
+            error "The script's folder isn't on the $SELF_UPDATE_BRANCH branch -- script update cancelled."
+            return 1
+        fi
+
+        tmp="$(mktemp)" || return 1
+        if ! git "$gitdir" show "origin/$SELF_UPDATE_BRANCH:$name" > "$tmp" 2>/dev/null ||
+           ! self_update_check_file "$tmp"; then
+            rm -f "$tmp"
+            error "The new version didn't pass the checks -- script not changed."
+            return 1
+        fi
+        rm -f "$tmp"
+
+        local was_exec=0
+        [[ -x "$SCRIPT_PATH" ]] && was_exec=1
+
+        if ! git -C "$dir" -c core.fileMode=false merge --ff-only --quiet "origin/$SELF_UPDATE_BRANCH"; then
+            error "git couldn't update the script (your copy has its own commits?) -- script not changed."
+            return 1
+        fi
+
+        [[ "$was_exec" -eq 1 ]] && chmod +x "$SCRIPT_PATH" 2> /dev/null
+
+        return 0
+    fi
+
+    new="$dir/.$name.new"
+
+    if ! git "$gitdir" show "origin/$SELF_UPDATE_BRANCH:$SELF_UPDATE_FILE" > "$new" 2>/dev/null ||
+       ! self_update_check_file "$new"; then
+        rm -f "$new"
+        error "The new version didn't pass the checks -- script not changed."
+        return 1
+    fi
+
+    chmod --reference="$SCRIPT_PATH" "$new" 2> /dev/null || chmod 755 "$new"
+    if [[ "$EUID" -eq 0 ]]; then
+        chown --reference="$SCRIPT_PATH" "$new" 2> /dev/null || true
+    fi
+
+    if ! cp -p -- "$SCRIPT_PATH" "$SCRIPT_PATH.bak"; then
+        rm -f "$new"
+        error "Couldn't save the current version as $name.bak -- script not changed."
+        return 1
+    fi
+
+    if ! mv -f -- "$new" "$SCRIPT_PATH"; then
+        rm -f "$new"
+        error "Couldn't replace the script -- script not changed."
+        return 1
+    fi
+
+    info "Previous version kept as $name.bak"
+    return 0
+}
+
+self_update_list_all() {
+    # "l" at the script's question: every new change.
+    local line n="${#SELF_UPDATE_COMMITS[@]}"
+
+    if [[ "$SELF_UPDATE_KNOWN" -eq 0 ]]; then
+        echo -e "${BOLD}Script -- latest changes${RESET}"
+    elif [[ "$n" -eq 1 ]]; then
+        echo -e "${BOLD}Script -- 1 new change${RESET}"
+    else
+        echo -e "${BOLD}Script -- all $n new changes${RESET}"
+    fi
+    echo "────────────────────────────────────────"
+
+    for line in "${SELF_UPDATE_COMMITS[@]}"; do
+        echo "$line"
+    done
+    echo
+}
+
+self_update_run() {
+    # Interactive, first step of update_server. $1 = where the update
+    # was asked from: "menu" (main menu "u") or "setup" (Setup > Update,
+    # or the CLI). Returns when there's nothing to do or it was skipped;
+    # on success it re-opens the script, which carries on with the
+    # update in the new version (see top_menu, setup_menu, update_server).
+    local from="$1" i shown=15 rc=0
+
+    # Only with someone at the keyboard to answer.
+    [[ -t 0 ]] || return 1
+
+    if ! command -v git > /dev/null 2>&1; then
+        warning "git is not installed -- can't check for script updates."
+        return 1
+    fi
+
+    info "Checking for script updates..."
+
+    if ! self_update_fetch "$SELF_UPDATE_TIMEOUT" > /dev/null 2>&1; then
+        warning "Couldn't check for script updates (no connection to GitHub)."
+        return 1
+    fi
+
+    self_update_status || rc=$?
+
+    case "$rc" in
+        1)
+            success "The script is up to date."
+            return 0
+            ;;
+        2)
+            warning "Couldn't read the script's latest version."
+            return 1
+            ;;
+    esac
+
+    echo
+    info "A new version of the script is available:"
+    echo
+    for ((i = 0; i < ${#SELF_UPDATE_COMMITS[@]} && i < shown; i++)); do
+        echo "    ${SELF_UPDATE_COMMITS[i]}"
+    done
+    if [[ "${#SELF_UPDATE_COMMITS[@]}" -gt "$shown" ]]; then
+        echo "    ... and $(( ${#SELF_UPDATE_COMMITS[@]} - shown )) more"
+    fi
+    echo
+
+    if [[ "$SELF_UPDATE_KNOWN" -eq 0 ]]; then
+        warning "Your copy doesn't match any published version (edited by hand?) -- the latest changes are listed."
+        info "It will be kept as $(basename -- "$SCRIPT_PATH").bak."
+        echo
+    fi
+
+    if ! update_ask "the script now" self_update_list_all; then
+        info "Script update skipped."
+        return 1
+    fi
+
+    echo
+    self_update_apply || return 1
+
+    success "Script updated -- re-opening it..."
+    sleep 2
+
+    update_check_cleanup     # exec doesn't run the EXIT trap
+
+    # Through bash, so it works even without the executable bit.
+    exec env JFM_SELF_UPDATED="$from" "${BASH:-bash}" "$SCRIPT_PATH" "${SCRIPT_ARGS[@]}"
+}
+
+# ============================================================
+# Update check (main menu)
+#
+# Every time the main menu opens, a background job looks for what's new
+# for the script (git fetch only) and for the Jellyfin image on Docker
+# Hub (its digest only): nothing is installed, Jellyfin isn't woken up.
+# The menu shows "Updates ● checking..." and redraws itself once when
+# it's done; without a connection the line just goes away. "u" / Setup
+# > Update then asks for each one.
+# ============================================================
+
+UPDATE_CHECK_STATE=""     # "" (not started) / checking / done
+UPDATE_CHECK_PID=""
+UPDATE_CHECK_DIR=""
+UPDATE_SUMMARY=""         # e.g. "script, Jellyfin"
+UPDATE_FROM=""            # "menu" while "u" runs update_server
+UPDATE_JELLYFIN_REMOTE="" # latest Jellyfin image digest seen on Docker Hub
+
+jellyfin_remote_digest() {
+    # Prints the digest of jellyfin/jellyfin:latest on Docker Hub: an
+    # anonymous token, then a HEAD request for the manifest (it doesn't
+    # count as a download).
+    local repo="${JELLYFIN_IMAGE%%:*}" token
+
+    command -v curl > /dev/null 2>&1 || return 1
+
+    token="$(curl -fsS --max-time 15 \
+        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" 2>/dev/null |
+        sed -n 's/.*"token":"\([^"]*\)".*/\1/p')"
+    [[ -n "$token" ]] || return 1
+
+    curl -fsSI --max-time 15 \
+        -H "Authorization: Bearer $token" \
+        -H "Accept: application/vnd.oci.image.index.v1+json" \
+        -H "Accept: application/vnd.docker.distribution.manifest.list.v2+json" \
+        -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+        -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+        "https://registry-1.docker.io/v2/$repo/manifests/latest" 2>/dev/null |
+        tr -d '\r' |
+        sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: *//p' |
+        grep -m 1 -E '^sha256:[0-9a-f]{64}$'
+}
+
+jellyfin_local_digests() {
+    # Digests of the jellyfin/jellyfin:latest image on this machine.
+    docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+        "${JELLYFIN_IMAGE%%:*}:latest" 2>/dev/null | sed -n 's/^[^@]*@//p'
+}
+
+update_check_collect() {
+    # $1 = fetch (go to GitHub / Docker Hub first) or local (what's
+    # already known). Prints name|news ("?" when unknown): script|N,
+    # jellyfin|0 or 1|remote digest.
+    local mode="$1" rc=0 spid="" script_ok=1
+
+    if [[ "$mode" == "fetch" ]]; then
+        self_update_fetch "$SELF_UPDATE_TIMEOUT" > /dev/null 2>&1 &
+        spid="$!"
+    fi
+
+    # Jellyfin's image, only when it is installed.
+    if [[ -f "$COMPOSE_FILE" ]] && command -v docker > /dev/null 2>&1; then
+        local remote locals
+        if [[ "$mode" == "fetch" ]]; then
+            remote="$(jellyfin_remote_digest)"
+        else
+            remote="$UPDATE_JELLYFIN_REMOTE"
+        fi
+        locals="$(jellyfin_local_digests)"
+        if [[ -z "$remote" || -z "$locals" ]]; then
+            echo "jellyfin|?"
+        elif grep -qxF "$remote" <<< "$locals"; then
+            echo "jellyfin|0|$remote"
+        else
+            echo "jellyfin|1|$remote"
+        fi
+    fi
+
+    if [[ -n "$spid" ]]; then
+        wait "$spid" || script_ok=0
+    fi
+
+    if [[ "$script_ok" -eq 0 ]]; then
+        echo "script|?"
+    else
+        self_update_status > /dev/null 2>&1 || rc=$?
+        case "$rc" in
+            0) echo "script|${#SELF_UPDATE_COMMITS[@]}" ;;
+            1) echo "script|0" ;;
+            *) echo "script|?" ;;
+        esac
+    fi
+}
+
+update_summary() {
+    # $1 = update_check_collect's lines -> "script, Jellyfin" (only what
+    # has news), or nothing.
+    local name n parts=()
+
+    while IFS="|" read -r name n _; do
+        [[ "$n" =~ ^[0-9]+$ ]] && [[ "$n" -gt 0 ]] || continue
+        case "$name" in
+            script)   parts+=("script") ;;
+            jellyfin) parts+=("Jellyfin") ;;
+        esac
+    done <<< "$1"
+
+    [[ "${#parts[@]}" -gt 0 ]] && join_by ", " "${parts[@]}"
+    return 0
+}
+
+update_check_start() {
+    # Main menu, interactive only: start the background check.
+    [[ -t 0 && -t 1 ]] || return 0
+
+    # Run with sudo on a normal user's install: don't check, git would
+    # leave root-owned files in their folder.
+    if [[ "$EUID" -eq 0 ]] && [[ "$(stat -c %u "$SCRIPT_PATH" 2>/dev/null)" != "0" ]]; then
+        return 0
+    fi
+
+    UPDATE_CHECK_DIR="$(mktemp -d 2> /dev/null)" || return 0
+    trap 'update_check_cleanup' EXIT
+
+    (
+        update_check_collect fetch > "$UPDATE_CHECK_DIR/result.tmp" 2> /dev/null
+        mv -f "$UPDATE_CHECK_DIR/result.tmp" "$UPDATE_CHECK_DIR/result" 2> /dev/null
+    ) < /dev/null > /dev/null 2>&1 &
+
+    UPDATE_CHECK_PID="$!"
+    UPDATE_CHECK_STATE="checking"
+}
+
+update_check_cleanup() {
+    # Leaving (or re-opening the script): drop the check's temp folder.
+    [[ -n "$UPDATE_CHECK_DIR" ]] && rm -rf "$UPDATE_CHECK_DIR"
+    UPDATE_CHECK_DIR=""
+}
+
+update_check_poll() {
+    # True (once) when the background check has just finished: its
+    # result is now in UPDATE_SUMMARY.
+    [[ "$UPDATE_CHECK_STATE" == "checking" ]] || return 1
+
+    if [[ -f "$UPDATE_CHECK_DIR/result" ]]; then
+        UPDATE_SUMMARY="$(update_summary "$(cat "$UPDATE_CHECK_DIR/result" 2> /dev/null)")"
+        UPDATE_JELLYFIN_REMOTE="$(sed -n 's/^jellyfin|[0-9]*|//p' "$UPDATE_CHECK_DIR/result" 2> /dev/null)"
+    elif kill -0 "$UPDATE_CHECK_PID" 2> /dev/null; then
+        return 1
+    else
+        UPDATE_SUMMARY=""      # ended without a result
+    fi
+
+    update_check_cleanup
+    UPDATE_CHECK_STATE="done"
+    return 0
+}
+
+update_check_wait() {
+    # Before the update (it uses git on the same repository): let the
+    # background check end.
+    [[ "$UPDATE_CHECK_STATE" == "checking" ]] || return 0
+    kill -0 "$UPDATE_CHECK_PID" 2> /dev/null || return 0
+
+    info "Waiting for the update check to finish..."
+    while kill -0 "$UPDATE_CHECK_PID" 2> /dev/null; do
+        sleep 0.2
+    done
+}
+
+update_check_refresh() {
+    # Back in the main menu after something that may have updated: work
+    # the line out again from what's already known (no network). A check
+    # still running brings its own result.
+    if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+        kill -0 "$UPDATE_CHECK_PID" 2> /dev/null && return 0
+        update_check_cleanup
+    fi
+
+    UPDATE_CHECK_STATE="done"
+    UPDATE_SUMMARY="$(update_summary "$(update_check_collect local)")"
+}
+
+# ============================================================
 # Unified top-level menu and CLI entry point
 # ============================================================
 
 top_menu() {
 
+    local just_updated=0 choice rc redraw
+
+    # Re-opened after the script updated itself during an update: carry
+    # on with it where it was asked from.
+    case "${JFM_SELF_UPDATED:-}" in
+        menu)
+            UPDATE_FROM=menu
+            update_server
+            UPDATE_FROM=""
+            update_check_refresh
+            [[ -z "$UPDATE_SUMMARY" ]] && just_updated=1
+            ;;
+        setup)
+            setup_menu
+            update_check_refresh
+            ;;
+        *)
+            update_check_start
+            ;;
+    esac
+
     while true; do
+
+        update_check_poll
 
         header "Jellyfin Manager"
 
         print_server_status
+
+        if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+            echo -e "Updates     ${DIM}● checking...${RESET}"
+        elif [[ -n "$UPDATE_SUMMARY" ]]; then
+            echo -e "Updates     ${YELLOW}● $UPDATE_SUMMARY${RESET}"
+        elif [[ "$just_updated" -eq 1 ]]; then
+            echo -e "Updates     ${GREEN}● all up to date${RESET}"
+        fi
 
         echo
         echo "  1  Server"
@@ -7239,19 +7874,60 @@ top_menu() {
         echo "  5  AutoBackup"
         echo
         echo "  6  Setup"
+        if [[ -n "$UPDATE_SUMMARY" ]]; then
+            echo
+            echo "  u  Update"
+        fi
         echo
         echo "  0  Exit"
         echo
 
-        read -r -p "Select: " choice || exit 0
+        choice=""
+
+        if [[ "$UPDATE_CHECK_STATE" == "checking" ]]; then
+            # Wait for the choice, but redraw once when the check finishes
+            # (anything typed meanwhile is kept).
+            printf 'Select: '
+            redraw=0
+            while true; do
+                read -r -t 1 choice
+                rc=$?
+                [[ "$rc" -eq 0 ]] && break
+                [[ "$rc" -gt 128 ]] || exit 0
+                if update_check_poll; then
+                    redraw=1
+                    break
+                fi
+            done
+            [[ "$redraw" -eq 1 ]] && continue
+        else
+            read -r -p "Select: " choice || exit 0
+        fi
+
+        just_updated=0
 
         case "$choice" in
+            u|U)
+                if [[ -n "$UPDATE_SUMMARY" ]]; then
+                    UPDATE_FROM=menu
+                    update_server
+                    UPDATE_FROM=""
+                    update_check_refresh
+                    [[ -z "$UPDATE_SUMMARY" ]] && just_updated=1
+                else
+                    error "Invalid selection."
+                    sleep 1
+                fi
+                ;;
             1) server_menu ;;
             2) media_menu ;;
             3) hardware_menu ;;
             4) sleep_menu ;;
             5) backup_menu ;;
-            6) setup_menu ;;
+            6)
+                setup_menu
+                update_check_refresh
+                ;;
             0)
                 clear_screen
                 exit 0
