@@ -68,8 +68,9 @@ last 10 kept).
 - **Install** — a new install, or **restore from a backup** (from a file
   or from rclone).
 - **Update** — the script itself (from GitHub) and the Jellyfin image,
-  asking before each one, keeping your settings. The main menu shows
-  when updates are available.
+  asking before each one, keeping your settings. The main menu checks
+  for updates every time it opens (in the background) and shows what's
+  new, also in Setup; without a connection the check is skipped.
 - **Uninstall** — full removal that leaves nothing behind, with an
   optional final backup.
 
