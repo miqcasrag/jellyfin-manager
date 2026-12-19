@@ -7615,6 +7615,13 @@ self_update_run() {
     # Only with someone at the keyboard to answer.
     [[ -t 0 ]] || return 1
 
+    # Run with sudo on a normal user's install: git would leave
+    # root-owned files in their folder and later updates would fail.
+    if [[ "$EUID" -eq 0 ]] && [[ "$(stat -c %u "$SCRIPT_PATH" 2>/dev/null)" != "0" ]]; then
+        warning "Script update skipped: run the script without sudo to update it."
+        return 1
+    fi
+
     if ! command -v git > /dev/null 2>&1; then
         warning "git is not installed -- can't check for script updates."
         return 1
